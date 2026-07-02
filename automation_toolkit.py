@@ -1,396 +1,330 @@
 #!/usr/bin/env python3
-"""
-Python Automation Toolkit
-Collection of standalone automation scripts for common tasks.
+"""Python Automation Toolkit.
+
+Four file-management tools behind one CLI: organise files into folders,
+find and remove duplicate files, create/rotate/restore zip backups, and
+analyse log files. Standard library only.
+
+Usage:
+    python automation_toolkit.py organize SRC DEST --by extension
+    python automation_toolkit.py duplicates DIR [--remove] [--keep newest] [--dry-run]
+    python automation_toolkit.py backup create SRC BACKUP_DIR [--rotate N]
+    python automation_toolkit.py backup restore BACKUP_DIR ARCHIVE_NAME DEST
+    python automation_toolkit.py logs FILE --errors | --levels | --pattern REGEX
 """
 
-import os
-import json
-import shutil
+import argparse
 import hashlib
+import json
 import logging
-from datetime import datetime, timedelta
-from pathlib import Path
-from typing import List, Dict, Any, Optional
-import subprocess
+import re
+import shutil
 import zipfile
-import csv
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
 
+def _collision_safe_dest(dest: Path) -> Path:
+    """Return a destination path that does not overwrite an existing file.
+
+    ``report.pdf`` becomes ``report_1.pdf``, then ``report_2.pdf``, and so on.
+    """
+    if not dest.exists():
+        return dest
+    counter = 1
+    while True:
+        candidate = dest.with_name(f"{dest.stem}_{counter}{dest.suffix}")
+        if not candidate.exists():
+            return candidate
+        counter += 1
+
+
 class FileOrganizer:
-    """Organize files by extension, date, or custom rules."""
-    
+    """Organise files into subfolders by extension, date, or custom rules."""
+
     def __init__(self, source_dir: str, dest_dir: str):
         self.source_dir = Path(source_dir)
         self.dest_dir = Path(dest_dir)
-    
+
+    def _move(self, file_path: Path, dest_folder: Path) -> None:
+        dest_folder.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(file_path), str(_collision_safe_dest(dest_folder / file_path.name)))
+
     def organize_by_extension(self) -> Dict[str, int]:
-        """Move files to folders based on extension."""
-        stats = {}
-        
-        for file_path in self.source_dir.iterdir():
+        """Move files to folders named after their extension."""
+        stats: Dict[str, int] = {}
+        for file_path in list(self.source_dir.iterdir()):
             if file_path.is_file():
-                ext = file_path.suffix.lower() or 'no_extension'
-                dest_folder = self.dest_dir / ext.replace('.', '')
-                dest_folder.mkdir(parents=True, exist_ok=True)
-                
-                shutil.move(str(file_path), str(dest_folder / file_path.name))
+                ext = file_path.suffix.lower() or "no_extension"
+                self._move(file_path, self.dest_dir / ext.replace(".", ""))
                 stats[ext] = stats.get(ext, 0) + 1
-        
-        logger.info(f"Organized {sum(stats.values())} files by extension")
+        logger.info("Organized %d files by extension", sum(stats.values()))
         return stats
-    
-    def organize_by_date(self, date_format: str = '%Y-%m') -> Dict[str, int]:
-        """Move files to folders based on modification date."""
-        stats = {}
-        
-        for file_path in self.source_dir.iterdir():
+
+    def organize_by_date(self, date_format: str = "%Y-%m") -> Dict[str, int]:
+        """Move files to folders named after their modification date."""
+        stats: Dict[str, int] = {}
+        for file_path in list(self.source_dir.iterdir()):
             if file_path.is_file():
                 mtime = datetime.fromtimestamp(file_path.stat().st_mtime)
                 folder_name = mtime.strftime(date_format)
-                dest_folder = self.dest_dir / folder_name
-                dest_folder.mkdir(parents=True, exist_ok=True)
-                
-                shutil.move(str(file_path), str(dest_folder / file_path.name))
+                self._move(file_path, self.dest_dir / folder_name)
                 stats[folder_name] = stats.get(folder_name, 0) + 1
-        
-        logger.info(f"Organized {sum(stats.values())} files by date")
+        logger.info("Organized %d files by date", sum(stats.values()))
         return stats
-    
+
     def organize_by_rules(self, rules: Dict[str, List[str]]) -> Dict[str, int]:
-        """Move files based on custom rules.
-        
+        """Move files matching glob patterns into named folders.
+
         Args:
-            rules: Dict mapping destination folder to list of patterns
-                   e.g., {'images': ['*.jpg', '*.png'], 'docs': ['*.pdf', '*.docx']}
+            rules: destination folder -> glob patterns,
+                   e.g. ``{"images": ["*.jpg", "*.png"], "docs": ["*.pdf"]}``
         """
-        stats = {}
-        
+        stats: Dict[str, int] = {}
         for dest_folder, patterns in rules.items():
-            dest_path = self.dest_dir / dest_folder
-            dest_path.mkdir(parents=True, exist_ok=True)
-            
             for pattern in patterns:
-                for file_path in self.source_dir.glob(pattern):
+                for file_path in list(self.source_dir.glob(pattern)):
                     if file_path.is_file():
-                        shutil.move(str(file_path), str(dest_path / file_path.name))
+                        self._move(file_path, self.dest_dir / dest_folder)
                         stats[dest_folder] = stats.get(dest_folder, 0) + 1
-        
-        logger.info(f"Organized {sum(stats.values())} files by rules")
+        logger.info("Organized %d files by rules", sum(stats.values()))
         return stats
 
 
 class DuplicateFinder:
-    """Find and handle duplicate files."""
-    
+    """Find and optionally remove duplicate files by content hash.
+
+    Files are first grouped by size (cheap) and only same-size files are
+    hashed (SHA-256), so large trees scan quickly.
+    """
+
     def __init__(self, directory: str):
         self.directory = Path(directory)
-        self.hash_cache: Dict[str, Path] = {}
-    
-    def calculate_hash(self, file_path: Path, block_size: int = 65536) -> str:
-        """Calculate MD5 hash of a file."""
-        hasher = hashlib.md5()
-        
-        with open(file_path, 'rb') as f:
+
+    @staticmethod
+    def calculate_hash(file_path: Path, block_size: int = 65536) -> str:
+        """SHA-256 of a file, read in chunks so memory stays flat."""
+        hasher = hashlib.sha256()
+        with open(file_path, "rb") as f:
             while chunk := f.read(block_size):
                 hasher.update(chunk)
-        
         return hasher.hexdigest()
-    
+
     def find_duplicates(self) -> Dict[str, List[Path]]:
-        """Find all duplicate files in directory."""
-        duplicates: Dict[str, List[Path]] = {}
-        
-        for file_path in self.directory.rglob('*'):
+        """Return ``{hash: [paths...]}`` for every set of identical files."""
+        by_size: Dict[int, List[Path]] = {}
+        for file_path in self.directory.rglob("*"):
             if file_path.is_file():
-                try:
-                    file_hash = self.calculate_hash(file_path)
-                    
-                    if file_hash in self.hash_cache:
-                        if file_hash not in duplicates:
-                            duplicates[file_hash] = [self.hash_cache[file_hash]]
-                        duplicates[file_hash].append(file_path)
-                    else:
-                        self.hash_cache[file_hash] = file_path
-                        
-                except Exception as e:
-                    logger.error(f"Error processing {file_path}: {e}")
-        
-        logger.info(f"Found {len(duplicates)} sets of duplicates")
-        return duplicates
-    
-    def remove_duplicates(self, keep: str = 'first') -> int:
-        """Remove duplicate files, keeping specified one."""
-        duplicates = self.find_duplicates()
-        removed_count = 0
-        
-        for file_hash, paths in duplicates.items():
-            if keep == 'first':
-                to_keep = paths[0]
-                to_remove = paths[1:]
-            elif keep == 'newest':
-                paths_sorted = sorted(paths, key=lambda p: p.stat().st_mtime, reverse=True)
-                to_keep = paths_sorted[0]
-                to_remove = paths_sorted[1:]
-            else:
+                by_size.setdefault(file_path.stat().st_size, []).append(file_path)
+
+        duplicates: Dict[str, List[Path]] = {}
+        for paths in by_size.values():
+            if len(paths) < 2:
                 continue
-            
-            for path in to_remove:
-                path.unlink()
-                removed_count += 1
-                logger.debug(f"Removed duplicate: {path}")
-        
-        logger.info(f"Removed {removed_count} duplicate files")
-        return removed_count
+            by_hash: Dict[str, List[Path]] = {}
+            for path in paths:
+                try:
+                    by_hash.setdefault(self.calculate_hash(path), []).append(path)
+                except OSError as e:
+                    logger.error("Error processing %s: %s", path, e)
+            for file_hash, group in by_hash.items():
+                if len(group) > 1:
+                    duplicates[file_hash] = sorted(group)
+
+        logger.info("Found %d sets of duplicates", len(duplicates))
+        return duplicates
+
+    def remove_duplicates(self, keep: str = "first", dry_run: bool = False) -> List[Path]:
+        """Delete duplicates, keeping one file per set.
+
+        Args:
+            keep: ``"first"`` (alphabetically first path) or ``"newest"``.
+            dry_run: if True, report what would be removed without deleting.
+
+        Returns:
+            The list of removed (or would-be-removed) paths.
+        """
+        if keep not in ("first", "newest"):
+            raise ValueError(f"keep must be 'first' or 'newest', got {keep!r}")
+
+        removed: List[Path] = []
+        for paths in self.find_duplicates().values():
+            if keep == "newest":
+                paths = sorted(paths, key=lambda p: p.stat().st_mtime, reverse=True)
+            for path in paths[1:]:
+                removed.append(path)
+                if dry_run:
+                    logger.info("[dry run] would remove: %s", path)
+                else:
+                    path.unlink()
+                    logger.debug("Removed duplicate: %s", path)
+
+        action = "Would remove" if dry_run else "Removed"
+        logger.info("%s %d duplicate files", action, len(removed))
+        return removed
 
 
 class BackupManager:
-    """Create and manage backups."""
-    
+    """Create, rotate, and restore timestamped zip backups."""
+
     def __init__(self, source: str, backup_dir: str):
         self.source = Path(source)
         self.backup_dir = Path(backup_dir)
         self.backup_dir.mkdir(parents=True, exist_ok=True)
-    
+
     def create_backup(self, name: Optional[str] = None) -> Path:
-        """Create a timestamped backup archive."""
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        backup_name = name or f"backup_{timestamp}"
-        backup_path = self.backup_dir / f"{backup_name}.zip"
-        
-        with zipfile.ZipFile(backup_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-            for file_path in self.source.rglob('*'):
+        """Zip the source tree into ``backup_<timestamp>.zip``."""
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        backup_path = self.backup_dir / f"{name or f'backup_{timestamp}'}.zip"
+        with zipfile.ZipFile(backup_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for file_path in sorted(self.source.rglob("*")):
                 if file_path.is_file():
-                    arcname = file_path.relative_to(self.source)
-                    zf.write(file_path, arcname)
-        
-        logger.info(f"Created backup: {backup_path}")
+                    zf.write(file_path, file_path.relative_to(self.source))
+        logger.info("Created backup: %s", backup_path)
         return backup_path
-    
+
     def rotate_backups(self, keep_count: int = 5) -> List[Path]:
-        """Remove old backups, keeping specified count."""
-        backups = sorted(
-            self.backup_dir.glob('*.zip'),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True
-        )
-        
+        """Delete the oldest backups beyond ``keep_count``."""
+        backups = sorted(self.backup_dir.glob("*.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
         removed = []
         for backup in backups[keep_count:]:
             backup.unlink()
             removed.append(backup)
-            logger.debug(f"Removed old backup: {backup}")
-        
-        logger.info(f"Rotated backups, removed {len(removed)} old backups")
+        logger.info("Rotated backups, removed %d", len(removed))
         return removed
-    
-    def restore_backup(self, backup_name: str, dest: str) -> None:
-        """Restore from a backup archive."""
+
+    def restore_backup(self, backup_name: str, dest: str) -> Path:
+        """Extract a named backup archive into ``dest``."""
         backup_path = self.backup_dir / backup_name
-        dest_path = Path(dest)
-        
         if not backup_path.exists():
             raise FileNotFoundError(f"Backup not found: {backup_path}")
-        
+        dest_path = Path(dest)
         dest_path.mkdir(parents=True, exist_ok=True)
-        
-        with zipfile.ZipFile(backup_path, 'r') as zf:
+        with zipfile.ZipFile(backup_path, "r") as zf:
             zf.extractall(dest_path)
-        
-        logger.info(f"Restored backup to: {dest_path}")
+        logger.info("Restored backup to: %s", dest_path)
+        return dest_path
 
 
 class LogAnalyzer:
-    """Analyze and parse log files."""
-    
+    """Extract errors, count levels, and grep patterns in a log file."""
+
+    LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
     def __init__(self, log_file: str):
         self.log_file = Path(log_file)
-    
+
     def extract_errors(self, output_file: Optional[str] = None) -> List[str]:
-        """Extract ERROR level log entries."""
-        errors = []
-        
-        with open(self.log_file, 'r') as f:
-            for line in f:
-                if 'ERROR' in line.upper():
-                    errors.append(line.strip())
-        
+        """Return ERROR/CRITICAL lines; optionally write them to a file."""
+        errors = [
+            line.strip()
+            for line in self.log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            if "ERROR" in line.upper() or "CRITICAL" in line.upper()
+        ]
         if output_file:
-            with open(output_file, 'w') as f:
-                f.write('\n'.join(errors))
-            logger.info(f"Wrote {len(errors)} errors to {output_file}")
-        
+            Path(output_file).write_text("\n".join(errors), encoding="utf-8")
+            logger.info("Wrote %d errors to %s", len(errors), output_file)
         return errors
-    
+
     def count_by_level(self) -> Dict[str, int]:
-        """Count log entries by level."""
-        counts = {}
-        
-        with open(self.log_file, 'r') as f:
-            for line in f:
-                line_upper = line.upper()
-                for level in ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL']:
-                    if level in line_upper:
-                        counts[level] = counts.get(level, 0) + 1
-                        break
-        
+        """Count lines per log level (first level found wins per line)."""
+        counts: Dict[str, int] = {}
+        for line in self.log_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            upper = line.upper()
+            for level in self.LEVELS:
+                if level in upper:
+                    counts[level] = counts.get(level, 0) + 1
+                    break
         return counts
-    
+
     def find_patterns(self, pattern: str) -> List[str]:
-        """Find entries matching a pattern."""
-        import re
-        
-        matches = []
+        """Return lines matching a regex (case-insensitive)."""
         regex = re.compile(pattern, re.IGNORECASE)
-        
-        with open(self.log_file, 'r') as f:
-            for line in f:
-                if regex.search(line):
-                    matches.append(line.strip())
-        
-        return matches
+        return [
+            line.strip()
+            for line in self.log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            if regex.search(line)
+        ]
 
 
-class Scheduler:
-    """Simple task scheduler for running scripts."""
-    
-    def __init__(self):
-        self.tasks: List[Dict[str, Any]] = []
-    
-    def add_task(
-        self,
-        name: str,
-        command: str,
-        schedule: str = 'daily',
-        time: str = '09:00'
-    ) -> None:
-        """Add a scheduled task."""
-        self.tasks.append({
-            'name': name,
-            'command': command,
-            'schedule': schedule,
-            'time': time,
-            'last_run': None
-        })
-    
-    def get_next_run(self, task: Dict[str, Any]) -> datetime:
-        """Calculate next run time for a task."""
-        now = datetime.now()
-        hour, minute = map(int, task['time'].split(':'))
-        
-        next_run = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        
-        if next_run <= now:
-            if task['schedule'] == 'daily':
-                next_run += timedelta(days=1)
-            elif task['schedule'] == 'hourly':
-                next_run += timedelta(hours=1)
-        
-        return next_run
-    
-    def save_config(self, config_file: str) -> None:
-        """Save tasks to config file."""
-        with open(config_file, 'w') as f:
-            json.dump(self.tasks, f, indent=2, default=str)
-    
-    def load_config(self, config_file: str) -> None:
-        """Load tasks from config file."""
-        with open(config_file, 'r') as f:
-            self.tasks = json.load(f)
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Python Automation Toolkit")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("organize", help="Organise files into subfolders")
+    p.add_argument("source")
+    p.add_argument("dest")
+    p.add_argument("--by", choices=["extension", "date"], default="extension")
+
+    p = sub.add_parser("duplicates", help="Find (and optionally remove) duplicate files")
+    p.add_argument("directory")
+    p.add_argument("--remove", action="store_true")
+    p.add_argument("--keep", choices=["first", "newest"], default="first")
+    p.add_argument("--dry-run", action="store_true")
+
+    p = sub.add_parser("backup", help="Create, rotate, or restore zip backups")
+    backup_sub = p.add_subparsers(dest="backup_command", required=True)
+    c = backup_sub.add_parser("create")
+    c.add_argument("source")
+    c.add_argument("backup_dir")
+    c.add_argument("--rotate", type=int, metavar="N", help="keep only the newest N archives")
+    r = backup_sub.add_parser("restore")
+    r.add_argument("backup_dir")
+    r.add_argument("archive_name")
+    r.add_argument("dest")
+
+    p = sub.add_parser("logs", help="Analyse a log file")
+    p.add_argument("file")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--errors", action="store_true")
+    g.add_argument("--levels", action="store_true")
+    g.add_argument("--pattern", metavar="REGEX")
+
+    return parser
 
 
-class WebhookSender:
-    """Send automated webhook notifications."""
-    
-    def __init__(self, webhook_url: str):
-        self.webhook_url = webhook_url
-    
-    def send_slack_message(
-        self,
-        text: str,
-        channel: Optional[str] = None,
-        username: str = 'Automation Bot'
-    ) -> Dict[str, Any]:
-        """Send message to Slack webhook."""
-        import requests
-        
-        payload = {
-            'text': text,
-            'username': username
-        }
-        
-        if channel:
-            payload['channel'] = channel
-        
-        response = requests.post(self.webhook_url, json=payload)
-        response.raise_for_status()
-        
-        return response.json()
-    
-    def send_discord_message(
-        self,
-        content: str,
-        username: str = 'Automation Bot'
-    ) -> Dict[str, Any]:
-        """Send message to Discord webhook."""
-        import requests
-        
-        payload = {
-            'content': content,
-            'username': username
-        }
-        
-        response = requests.post(self.webhook_url, json=payload)
-        response.raise_for_status()
-        
-        return response.json()
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
 
-
-if __name__ == '__main__':
-    # Example usage
-    import argparse
-    
-    parser = argparse.ArgumentParser(description='Python Automation Toolkit')
-    subparsers = parser.add_subparsers(dest='command', help='Available commands')
-    
-    # File organizer command
-    organize_parser = subparsers.add_parser('organize', help='Organize files')
-    organize_parser.add_argument('source', help='Source directory')
-    organize_parser.add_argument('dest', help='Destination directory')
-    organize_parser.add_argument('--by', choices=['extension', 'date'], default='extension')
-    
-    # Duplicate finder command
-    dup_parser = subparsers.add_parser('duplicates', help='Find duplicates')
-    dup_parser.add_argument('directory', help='Directory to scan')
-    dup_parser.add_argument('--remove', action='store_true', help='Remove duplicates')
-    
-    # Backup command
-    backup_parser = subparsers.add_parser('backup', help='Create backup')
-    backup_parser.add_argument('source', help='Source directory')
-    backup_parser.add_argument('dest', help='Backup directory')
-    
-    args = parser.parse_args()
-    
-    if args.command == 'organize':
+    if args.command == "organize":
         organizer = FileOrganizer(args.source, args.dest)
-        if args.by == 'extension':
-            organizer.organize_by_extension()
-        else:
-            organizer.organize_by_date()
-    
-    elif args.command == 'duplicates':
+        stats = organizer.organize_by_extension() if args.by == "extension" else organizer.organize_by_date()
+        print(json.dumps(stats, indent=2))
+
+    elif args.command == "duplicates":
         finder = DuplicateFinder(args.directory)
-        if args.remove:
-            finder.remove_duplicates()
+        if args.remove or args.dry_run:
+            removed = finder.remove_duplicates(keep=args.keep, dry_run=args.dry_run)
+            print(json.dumps([str(p) for p in removed], indent=2))
         else:
-            finder.find_duplicates()
-    
-    elif args.command == 'backup':
-        backup_mgr = BackupManager(args.source, args.dest)
-        backup_mgr.create_backup()
+            dupes = finder.find_duplicates()
+            print(json.dumps({h[:12]: [str(p) for p in ps] for h, ps in dupes.items()}, indent=2))
+
+    elif args.command == "backup":
+        if args.backup_command == "create":
+            manager = BackupManager(args.source, args.backup_dir)
+            print(manager.create_backup())
+            if args.rotate:
+                manager.rotate_backups(keep_count=args.rotate)
+        else:
+            manager = BackupManager(args.dest, args.backup_dir)
+            manager.restore_backup(args.archive_name, args.dest)
+
+    elif args.command == "logs":
+        analyzer = LogAnalyzer(args.file)
+        if args.errors:
+            print("\n".join(analyzer.extract_errors()))
+        elif args.levels:
+            print(json.dumps(analyzer.count_by_level(), indent=2))
+        else:
+            print("\n".join(analyzer.find_patterns(args.pattern)))
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

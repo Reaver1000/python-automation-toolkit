@@ -1,3 +1,3 @@
-# Standard library only - no external dependencies
-# For webhook functionality, install requests:
-# pip install requests
+# Runtime: standard library only.
+# Dev/test:
+pytest>=8
